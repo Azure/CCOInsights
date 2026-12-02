@@ -3,7 +3,7 @@ section CcoDashboardAzureConnector;
 
 // Oauth info from azure portal
 client_id_global = Text.FromBinary(Extension.Contents("client_id_global"));
-redirect_uri_global = "https://de-users-preview.sqlazurelabs.com/account/reply/";
+redirect_uri_global = "https://oauth.powerbi.com/views/oauthredirect.html";
 // Oauth info from azure portal government
 client_id_gov = Text.FromBinary(Extension.Contents("client_id_govus"));
 // redirect_uri_gov = "https://portal.azure.us/signin/index/?feature.refreshtokenbinding=true&feature.usemsallogin=true";

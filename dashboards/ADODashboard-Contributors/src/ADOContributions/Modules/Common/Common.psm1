@@ -11,7 +11,7 @@ Function Get-Project {
     $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
 
     Write-Host "Fetching projects..."
-    $projectsBaseUrl = "https://dev.azure.com/$($organization)/_apis/projects?api-version=6.0"
+    $projectsBaseUrl = "https://dev.azure.com/$($organization)/_apis/projects?api-version=6.0&`$top=1000"
     $encodedToken = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes((":{0}" -f $pat)))
     $header = @{authorization = "Basic $encodedToken" }
 

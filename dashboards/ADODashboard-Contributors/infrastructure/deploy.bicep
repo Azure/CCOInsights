@@ -25,18 +25,6 @@ resource appService 'Microsoft.Web/sites@2021-03-01' = {
   }
   properties: {
     enabled: true
-    hostNameSslStates: [
-      {
-        hostType: 'Standard'
-        name: '${name}.azurewebsites.net'
-        sslState: 'Disabled'
-      }
-      {
-        hostType: 'Repository'
-        name: '${name}.scm.azurewebsites.net'
-        sslState: 'Disabled'
-      }
-    ]
     hyperV: false
     isXenon: false
     reserved: false
@@ -49,9 +37,10 @@ resource appService 'Microsoft.Web/sites@2021-03-01' = {
       http20Enabled: false
       functionAppScaleLimit: 200
       minimumElasticInstanceCount: 1
-      netFrameworkVersion: 'v4.0'
-      phpVersion: '5.6'
-      powerShellVersion: '~7'
+      netFrameworkVersion: 'v8.0'
+      powerShellVersion: '7.6'
+      ftpsState: 'Disabled'
+      minTlsVersion: '1.2'
     }
     clientAffinityEnabled: false
     clientCertEnabled: false
@@ -70,8 +59,8 @@ resource appServiceLogging 'Microsoft.Web/sites/config@2020-06-01' = {
   parent: appService
   name: 'appsettings'
   properties: {
-    APPINSIGHTS_INSTRUMENTATIONKEY: appInsights.properties.InstrumentationKey
-    FUNCTIONS_EXTENSION_VERSION: '~3'
+    APPLICATIONINSIGHTS_CONNECTION_STRING: appInsights.properties.ConnectionString
+    FUNCTIONS_EXTENSION_VERSION: '~4'
     FUNCTIONS_WORKER_RUNTIME: 'powershell'
     WEBSITE_CONTENTAZUREFILECONNECTIONSTRING: 'DefaultEndpointsProtocol=https;AccountName=${storageAccount.name};AccountKey=${storageAccount.listKeys().keys[0].value};EndpointSuffix=core.windows.net'
     WEBSITE_CONTENTSHARE: appService.name
@@ -122,10 +111,10 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2021-08-01' = {
   sku: {
     name: 'Standard_LRS'
   }
-  kind: 'Storage'
+  kind: 'StorageV2'
   properties: {
     minimumTlsVersion: 'TLS1_2'
-    allowBlobPublicAccess: true
+    allowBlobPublicAccess: false
     networkAcls: {
       bypass: 'AzureServices'
       virtualNetworkRules: []

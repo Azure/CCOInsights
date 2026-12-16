@@ -161,4 +161,41 @@ function Save-CcoGraphQuery {
     finally { Remove-Item $folder -Recurse -ErrorAction SilentlyContinue }
 }
 
-Export-ModuleMember -Function Get-CcoKey, Save-CcoBlob, Invoke-CcoGet, Save-CcoArm, Save-CcoLogQuery, Save-CcoGraphQuery
+function Save-CcoDirectory {
+    # Saves the names behind the role assignments as graph/users.json, graph/groups.json and
+    # graph/serviceprincipals.json. Nothing is uploaded unless all three lists were read completely, so a missing
+    # permission keeps the previous files. Returns the row counts, or the reason nothing was saved.
+    $graph = 'https://graph.microsoft.com/v1.0/'
+    $lists = [ordered]@{
+        users             = 'users?$top=999&$select=id,displayName,mailNickname,mail,userPrincipalName,userType,accountEnabled,jobTitle,department,companyName'
+        groups            = 'groups?$top=999&$select=id,displayName,mailNickname,mail,description'
+        serviceprincipals = 'servicePrincipals?$top=999&$select=id,displayName,appDisplayName,appId,servicePrincipalType,accountEnabled,signInAudience,keyCredentials'
+    }
+    $result = [ordered]@{}
+    foreach ($name in $lists.Keys) {
+        $rows = [Collections.Generic.List[object]]::new()
+        $next = $graph + $lists[$name]
+        while ($next) {
+            $page = Invoke-CcoGet -Url $next
+            if ($null -eq $page) { return "not updated: $name cannot be read from Microsoft Graph" }
+            foreach ($row in @($page.value)) {
+                if ($name -eq 'serviceprincipals') {
+                    # Only the latest certificate date is kept, never the key data.
+                    $latest = $row.keyCredentials.endDateTime | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
+                    $date = if ($latest) { ([datetime]$latest).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
+                    $row = $row | Select-Object id, displayName, appDisplayName, appId, servicePrincipalType, accountEnabled, signInAudience,
+                        @{ Name = 'expirationDate'; Expression = { $date } }
+                }
+                $rows.Add($row)
+            }
+            $next = $page.'@odata.nextLink'
+        }
+        $result[$name] = $rows.ToArray()
+    }
+    foreach ($name in $result.Keys) {
+        Save-CcoBlob -Key "graph/$name.json" -Json (@{ value = $result[$name] } | ConvertTo-Json -Depth 5 -Compress)
+    }
+    return (($result.Keys | ForEach-Object { "$($result[$_].Count) $_" }) -join ', ')
+}
+
+Export-ModuleMember -Function Get-CcoKey, Save-CcoBlob, Invoke-CcoGet, Save-CcoArm, Save-CcoLogQuery, Save-CcoGraphQuery, Save-CcoDirectory

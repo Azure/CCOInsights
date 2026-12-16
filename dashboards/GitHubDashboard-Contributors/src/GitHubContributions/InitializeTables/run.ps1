@@ -1,16 +1,5 @@
-using namespace System.Net
-
-# Input bindings are passed in via param block.
 param($Request, $TriggerMetadata)
 
-Import-Module Common
-Get-Repository
-Get-Forks
-Get-Clones
-$users = Get-OpenPullRequests
-$pullRequestsNumbers = Get-ClosedPullRequests
-Get-Stargazers
-Get-Contributors -users $users
-Get-Traffic
-Get-Issues
-Get-Releases
+# Reads the whole history again. Not needed for the first load: GitHubDailySync does it by itself.
+Import-Module "$PSScriptRoot/../Modules/Common/Common.psm1" -Force
+Sync-GitHub -Full

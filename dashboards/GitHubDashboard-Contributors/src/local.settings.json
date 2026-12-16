@@ -3,8 +3,6 @@
     "Values": {
         "owner": "Azure",
         "repository": "CCOInsights",
-        "resourceGroup": "GithubccotestRG",
-        "storageAccount": "ccoghcontsta",
-        "pat": "<<PAT>>"
+        "storageAccount": "ccoghcontsta"
     }
 }

@@ -14,7 +14,7 @@ With the previous backend deployed, you can now download the [GitHubContribution
 
 - The Storage account [access key][StorageAccountAccessKey].
 
-After that you will be able to monitor your contributions!
+After that you will be able to monitor your contributions! Use the **Repository** and **Github User** filters at the top to focus on one repository or person.
 
 ![GitHub Contributions][GitHubContributions]
 

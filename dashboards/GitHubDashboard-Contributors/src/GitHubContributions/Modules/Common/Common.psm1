@@ -1,494 +1,293 @@
-using namespace System.Net
+# Collects GitHub data for one repository, or for every repository of an owner, into Azure Storage tables.
+# App settings: owner, repository (a name, or * for all the repositories the token can read), storageAccount, pat.
 
+$ErrorActionPreference = 'Stop'
+$script:tableToken = $null
 
-Function Get-Repository {
+#region GitHub
 
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Repository"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching repository..."
-    $repositoryBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)"
-    $header = @{authorization = "token $pat" }
-
-    $repository = Invoke-RestMethod -Uri $repositoryBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    $repositoryTable = @{
-        owner      = $repository.owner.login
-        id         = $repository.id
-        name       = $repository.name
-        fullName   = $repository.full_name
-        forks      = $repository.forks
-        watchers   = $repository.subscribers_count
-        stargazers = $repository.stargazers_count
-        size       = $repository.size
-        openIssues = $repository.open_issues
-        createdAt  = $repository.created_at
-    }
-    Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $repository.id -property $repositoryTable -UpdateExisting | Out-Null
-    Write-Host "Repository successfully loaded"
-}
-Function Get-Forks {
-    [CmdletBinding()]
+# GET or POST with retries. Returns the parsed answer, or $null for the status codes in -Ignore.
+Function Invoke-GitHub {
     param (
-        [Parameter(Mandatory = $false)]
-        [Switch]$DailyRefresh
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [string]$Body,
+        [int[]]$Ignore = @(),
+        [int]$Attempts = 6,
+        [switch]$Raw
     )
+    $request = @{
+        Uri                = $Uri
+        Method             = $(if ($Body) { 'Post' } else { 'Get' })
+        Headers            = @{ Authorization = "Bearer $($env:pat)"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'CCOInsights' }
+        ContentType        = 'application/json'
+        SkipHttpErrorCheck = $true
+        TimeoutSec         = 100
+    }
+    if ($Body) { $request.Body = $Body }
+    for ($i = 1; $i -le $Attempts; $i++) {
+        $reason = $null; $wait = 5 * $i
+        try { $r = Invoke-WebRequest @request } catch { $r = $null; $reason = $_.Exception.Message }
+        if ($r) {
+            $status = [int]$r.StatusCode
+            $isJson = "$($r.Headers['Content-Type'])" -like '*json*'
+            if ($status -eq 200 -and $isJson) { if ($Raw) { return $r } else { return $r.Content | ConvertFrom-Json } }
+            if ($status -in $Ignore -and "$($r.Content)" -notmatch 'rate limit') { return $null }
+            $reason = "HTTP $status"
+            if ($status -in 403, 429 -and ("$($r.Content)" -match 'rate limit' -or $r.Headers['Retry-After'])) {
+                $reset = "$($r.Headers['X-RateLimit-Reset'])"
+                if ($r.Headers['Retry-After']) { $wait = [int]"$($r.Headers['Retry-After'])" }
+                elseif ("$($r.Headers['X-RateLimit-Remaining'])" -eq '0' -and $reset) { $wait = [Math]::Max(5, [long]$reset - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 5) }
+                else { $wait = 60 }
+            }
+            elseif ($status -ge 400 -and $status -lt 500) { throw "GitHub answered $status for $Uri" }
+        }
+        Write-Host "GitHub: $reason, attempt $i, waiting ${wait}s"
+        if ($i -lt $Attempts) { Start-Sleep -Seconds $wait }
+    }
+    throw "GitHub did not answer $Uri after $Attempts attempts: $reason"
+}
 
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
+Function Invoke-GitHubGraph {
+    param ([string]$Query, [hashtable]$Variables, [int]$Attempts = 6)
+    $answer = Invoke-GitHub -Uri 'https://api.github.com/graphql' -Attempts $Attempts -Body (@{ query = $Query; variables = $Variables } | ConvertTo-Json -Depth 5)
+    if ($answer.errors) { throw "GitHub GraphQL: $($answer.errors[0].message)" }
+    return $answer.data
+}
 
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Forks"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    $forksBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/forks?per_page=100"
-    $header = @{authorization = "token $pat" }
+# Every item of a REST list. Nothing, for the status codes in -Ignore.
+Function Get-GitHubRest {
+    param ([string]$Path, [int[]]$Ignore = @())
     $page = 1
-
-    Write-Host "Fetching Forks..."
-    $forks = Invoke-RestMethod -Uri $forksBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $forks = $forks | Where-Object { $_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
-    }
-    $dashboardForks = @()
-    while ($forks.Count -gt 0) {
-        $forks | ForEach-Object {
-            $fork = @{
-                id        = $_.id
-                fullName  = $_.full_name
-                owner     = $_.owner.login
-                createdAt = $_.created_at
-            }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.id -property $fork -UpdateExisting | Out-Null
-            $dashboardForks += $fork
-            #Check if the fork has been forked (2nd level)
-            try {
-                $secondForks = Invoke-RestMethod -Uri $_.forks_url -Method Get -ContentType "application/json" -Headers $header
-                $secondForks | ForEach-Object {
-                    $fork = @{
-                        id        = $_.id
-                        fullName  = $_.full_name
-                        owner     = $_.owner.login
-                        createdAt = $_.created_at
-                    }
-                    Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.id -property $fork -UpdateExisting | Out-Null
-                    $dashboardForks += $fork
-                }
-            }
-            catch {
-                $StatusCode = $_.Exception.Response.StatusCode.value__
-                if ($StatusCode -eq "404") {
-                    Write-Host "Fork not found"
-                }
-                else {
-                    Write-Host "$($_.Exception.Message)"
-                }
-            }
-        }
-        $page += 1
-        $uri = $forksBaseUrl + "&page=$page"
-        $forks = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-        if ($DailyRefresh) {
-            $forks = $forks | Where-Object { $_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
-        }
-    }
-    Write-Host "$($dashboardForks.Count) Forks successfully loaded"
+    do {
+        $items = @(Invoke-GitHub -Uri "https://api.github.com/$Path$(if ($Path.Contains('?')) { '&' } else { '?' })per_page=100&page=$page" -Ignore $Ignore | ForEach-Object { $_ })
+        $items
+        $page++
+    } while ($items.Count -eq 100)
 }
 
-Function Get-Clones {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $false)]
-        [Switch]$DailyRefresh
-    )
+# Number of pull requests, from the number of the last page of a list with one item per page.
+Function Get-PullRequestCount {
+    param ([string]$Path)
+    $r = Invoke-GitHub -Uri "https://api.github.com/$Path/pulls?state=all&per_page=1" -Raw
+    if ("$($r.Headers['Link'])" -match '[?&]page=(\d+)>; rel="last"') { return [int]$Matches[1] }
+    return @($r.Content | ConvertFrom-Json | ForEach-Object { $_ }).Count
+}
 
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
+# Number of issues. The REST list mixes them with the pull requests and has no last page: the search counts them.
+Function Get-IssueCount {
+    param ([string]$FullName)
+    return [int](Invoke-GitHub -Uri "https://api.github.com/search/issues?q=repo:$FullName+type:issue&per_page=1").total_count
+}
 
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Clones"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching Clones..."
-    $clonesBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/traffic/clones?per_page=100"
-    $header = @{authorization = "token $pat" }
-    $page = 1
-
-    $clones = Invoke-RestMethod -Uri $clonesBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $clones = $clones | Where-Object { $_.timestamp -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
+# Reads the pull requests or issues of a repository page by page: all of them, or only those updated after -Since.
+# GraphQL now and then answers "0 items" or "no more pages" when there are more, without an error. -Expected is the
+# number counted through REST: a page that contradicts it is asked again, and the list fails if it stays incomplete.
+Function Get-GitHubList {
+    param ([string]$Repository, [string]$List, [string]$Fields, [int]$Expected, $Since)
+    if ($Expected -eq 0) { return }
+    # Creation order does not move while the pages are read; update order finds the changes first.
+    $order = if ($Since) { '{field:UPDATED_AT,direction:DESC}' } else { '{field:CREATED_AT,direction:ASC}' }
+    $query = "query(`$owner:String!,`$name:String!,`$size:Int!,`$cursor:String){repository(owner:`$owner,name:`$name){list:$List(first:`$size,after:`$cursor,orderBy:$order){totalCount pageInfo{hasNextPage endCursor} nodes{$Fields}}}}"
+    $size = 50; $cursor = $null; $seen = 0; $doubts = 0
+    while ($true) {
+        try {
+            $page = (Invoke-GitHubGraph -Query $query -Attempts 3 -Variables @{ owner = $env:owner; name = $Repository; size = $size; cursor = $cursor }).repository.list
+        }
+        catch {
+            # GitHub gives up on pages that are too heavy: ask for smaller ones.
+            if ($size -le 10) { throw }
+            $size = [int][Math]::Max(10, [Math]::Floor($size / 2)); continue
+        }
+        $nodes = @($page.nodes | Where-Object { $_ })
+        $last = -not $page.pageInfo.hasNextPage
+        if ($page.totalCount -lt $Expected -or ($last -and $seen + $nodes.Count -lt $Expected) -or (-not $last -and -not $nodes)) {
+            $doubts++
+            if ($doubts -gt 8) { throw "$List incomplete: $($seen + $nodes.Count) of $Expected" }
+            Start-Sleep -Seconds (2 * $doubts); continue
+        }
+        $doubts = 0
+        foreach ($node in $nodes) {
+            if ($Since -and $node.updatedAt -lt $Since) { return }
+            $node
+        }
+        $seen += $nodes.Count
+        if ($last) { return }
+        $cursor = $page.pageInfo.endCursor
     }
-    $dashboardClones = @()
-    while ((($clones.clones).Count -gt 0) -and ($page -lt 10)) {
-        $clones.clones | ForEach-Object {
-            $id = [int]((([string]$_.timestamp).Split(" ")[0]) -replace "/", "")
-            $clone = @{
-                id      = $id
-                date    = $_.timestamp
-                uniques = $_.uniques
-                count   = $_.count
+}
+
+Function Get-GitHubRepositories {
+    if ($env:repository -and $env:repository -ne '*') { return $env:repository }
+    $kind = if ((Invoke-GitHub -Uri "https://api.github.com/users/$($env:owner)").type -eq 'Organization') { 'orgs' } else { 'users' }
+    return (Get-GitHubRest -Path "$kind/$($env:owner)/repos").name | Sort-Object -Unique
+}
+
+#endregion
+
+#region Storage tables
+
+# Request headers and query string for the table service: the managed identity in Azure, a SAS (TABLE_SAS) for local runs.
+Function Get-TableAccess {
+    $headers = @{ 'x-ms-version' = '2019-02-02'; DataServiceVersion = '3.0;'; Accept = 'application/json;odata=nometadata' }
+    if ($env:TABLE_SAS) { return @{ Headers = $headers; Query = $env:TABLE_SAS.TrimStart('?') } }
+    if (-not $script:tableToken -or [DateTimeOffset]::FromUnixTimeSeconds([long]$script:tableToken.expires_on) -lt [DateTimeOffset]::UtcNow.AddMinutes(5)) {
+        $script:tableToken = Invoke-RestMethod -Uri "$($env:IDENTITY_ENDPOINT)?resource=https://storage.azure.com/&api-version=2019-08-01" -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER } -MaximumRetryCount 3 -RetryIntervalSec 5
+    }
+    $headers.Authorization = "Bearer $($script:tableToken.access_token)"
+    return @{ Headers = $headers; Query = '' }
+}
+
+Function Invoke-Table {
+    param ([string]$Path, [string]$Method = 'Get', $Body, [string]$ContentType = 'application/json', [int[]]$Ignore = @())
+    for ($i = 1; $i -le 5; $i++) {
+        $access = Get-TableAccess
+        $uri = "https://$($env:storageAccount).table.core.windows.net/$Path"
+        if ($access.Query) { $uri += $(if ($Path.Contains('?')) { '&' } else { '?' }) + $access.Query }
+        $request = @{ Uri = $uri; Method = $Method; Headers = $access.Headers; SkipHttpErrorCheck = $true; SkipHeaderValidation = $true; TimeoutSec = 100 }
+        if ($Body) { $request.Body = $Body; $request.ContentType = $ContentType }
+        try { $r = Invoke-WebRequest @request } catch { $r = $null; $reason = $_.Exception.GetType().Name }
+        if ($r) {
+            if ($r.StatusCode -lt 300 -or $r.StatusCode -in $Ignore) { return $r }
+            $reason = "HTTP $($r.StatusCode)"
+            if ($r.StatusCode -lt 500 -and $r.StatusCode -notin 408, 429) { break }
+        }
+        Start-Sleep -Seconds (3 * $i)
+    }
+    # The address can hold a SAS: never print it.
+    throw "Storage table call '$Method $($Path.Split('?')[0])' failed: $reason"
+}
+
+Function Initialize-Tables {
+    foreach ($Name in 'Repository', 'Forks', 'Clones', 'Views', 'OpenPullRequests', 'ClosedPullRequests', 'Stargazers', 'Contributors', 'Issues', 'Releases', 'SyncState') {
+        Invoke-Table -Path 'Tables' -Method Post -Body (@{ TableName = $Name } | ConvertTo-Json) -Ignore 409 | Out-Null
+    }
+}
+
+# Inserts or replaces rows, 100 at a time. The partition is the repository.
+Function Save-Rows {
+    param ([string]$Table, [string]$Partition, [string]$KeyName, [object[]]$Rows)
+    $unique = [ordered]@{}
+    foreach ($row in $Rows) { if ($row) { $unique["$($row[$KeyName])"] = $row } }
+    $keys = @($unique.Keys)
+    for ($start = 0; $start -lt $keys.Count; $start += 100) {
+        $batch = "batch_$([guid]::NewGuid())"; $changes = "changeset_$([guid]::NewGuid())"
+        $body = [Text.StringBuilder]::new()
+        [void]$body.Append("--$batch`r`nContent-Type: multipart/mixed; boundary=$changes`r`n`r`n")
+        foreach ($key in $keys[$start..([Math]::Min($start + 99, $keys.Count - 1))]) {
+            $entity = @{ PartitionKey = $Partition; RowKey = $key }
+            foreach ($property in $unique[$key].GetEnumerator()) {
+                if ($null -eq $property.Value) { continue }
+                if ($property.Value -is [datetime]) { $entity["$($property.Key)@odata.type"] = 'Edm.DateTime'; $entity[$property.Key] = $property.Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+                elseif ($property.Value -is [long]) { $entity["$($property.Key)@odata.type"] = 'Edm.Int64'; $entity[$property.Key] = "$($property.Value)" }
+                else { $entity[$property.Key] = $property.Value }
             }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $id -property $clone -UpdateExisting | Out-Null
-            $dashboardClones += $clone
+            $address = "https://$($env:storageAccount).table.core.windows.net/$Table(PartitionKey='$([uri]::EscapeDataString($Partition))',RowKey='$([uri]::EscapeDataString($key))')"
+            [void]$body.Append("--$changes`r`nContent-Type: application/http`r`nContent-Transfer-Encoding: binary`r`n`r`nPUT $address HTTP/1.1`r`nContent-Type: application/json`r`nAccept: application/json;odata=nometadata`r`nDataServiceVersion: 3.0;`r`n`r`n")
+            [void]$body.Append(($entity | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii)).Append("`r`n")
         }
-        $page += 1
-        $uri = $clonesBaseUrl + "&page=$page"
-        $clones = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-        if ($DailyRefresh) {
-            $clones = $clones | Where-Object { $_.timestamp -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
-        }
+        [void]$body.Append("--$changes--`r`n--$batch--`r`n")
+        $answer = Invoke-Table -Path '$batch' -Method Post -Body $body.ToString() -ContentType "multipart/mixed; boundary=$batch"
+        $text = if ($answer.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($answer.Content) } else { "$($answer.Content)" }
+        if ($text -match 'HTTP/1\.1 [45]\d\d[^\r\n]*') { throw "Storage table '$Table', $Partition`: $($Matches[0]) $([regex]::Match($text, '"code":"[^"]*"').Value)" }
     }
-    Write-Host "$($dashboardClones.Count) Clones successfully loaded"
+    return $keys.Count
 }
 
-Function Get-OpenPullRequests {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $false)]
-        [Switch]$DailyRefresh
-    )
-    
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
+Function Get-LastSync {
+    param ([string]$Partition)
+    $r = Invoke-Table -Path "SyncState(PartitionKey='$([uri]::EscapeDataString($Partition))',RowKey='sync')" -Ignore 404
+    if ($r.StatusCode -eq 404) { return $null }
+    return ([datetime]($r.Content | ConvertFrom-Json).lastSync).ToUniversalTime()
+}
 
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "OpenPullRequests"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
+#endregion
 
-    Write-Host "Fetching open pull requests..."
-    $openPullRequestsBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/pulls?state=all&per_page=100"
-    $header = @{authorization = "token $pat" }
-    $page = 1
+Function Sync-Repository {
+    param ([string]$Name, [switch]$Full)
 
-    $openPullRequests = Invoke-RestMethod -Uri $openPullRequestsBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $openPullRequests = $openPullRequests | Where-Object { ($_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) -or ($_.closed_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) }
+    $started = [datetime]::UtcNow
+    # Two hours of overlap, so nothing that changed during the previous run is missed.
+    $since = if ($Full) { $null } else { Get-LastSync -Partition $Name }
+    if ($since) { $since = $since.AddHours(-2) }
+    $path = "repos/$($env:owner)/$Name"
+    $repo = Invoke-GitHub -Uri "https://api.github.com/$path"
+    $pullCount = Get-PullRequestCount -Path $path
+    $issueCount = if ($repo.has_issues) { Get-IssueCount -FullName $repo.full_name } else { 0 }
+    $count = [ordered]@{}
+
+    $pulls = [Collections.Generic.List[hashtable]]::new(); $people = @{}
+    Get-GitHubList -Repository $Name -List 'pullRequests' -Expected $pullCount -Since $since -Fields 'fullDatabaseId number state title createdAt updatedAt closedAt mergedAt additions deletions changedFiles author{login avatarUrl ... on User{databaseId} ... on Bot{databaseId}}' | ForEach-Object {
+            $login = if ($_.author) { $_.author.login } else { 'ghost' }
+            $people[$login] = @{ login = $login; avatar = "$($_.author.avatarUrl)"; id = [long]$_.author.databaseId; repository = $Name }
+            $pulls.Add(@{
+                id = [long]$_.fullDatabaseId; number = [int]$_.number; user = $login; state = $(if ($_.state -eq 'OPEN') { 'open' } else { 'closed' }); title = $_.title
+                createdDate = $_.createdAt; closedDate = $_.closedAt; mergedDate = $_.mergedAt
+                additions = [int]$_.additions; deletions = [int]$_.deletions; changedFiles = [int]$_.changedFiles; repository = $Name
+            })
     }
-    $dashboardopenPullRequests = @()
-    while (($openPullRequests.Count -gt 0) -and ($page -lt 10)) {
-        $openPullRequests | ForEach-Object {
-            $statsUrl = "https://api.github.com/repos/$($owner)/$($repository)/pulls/$($_.number)"
-            $stats = Invoke-RestMethod -Uri $statsUrl -Method Get -ContentType "application/json" -Headers $header
-            $openPullRequest = @{
-                id           = $_.id
-                number       = $_.number
-                user         = $_.user.login
-                state        = $_.state
-                title        = $_.title
-                createdDate  = $_.created_at
-                additions    = $stats.additions
-                deletions    = $stats.deletions
-                changedFiles = $stats.changed_files
+    # OpenPullRequests holds every pull request, open or closed: the dashboard computes its closed rate from it.
+    $count.pullRequests = Save-Rows -Table 'OpenPullRequests' -Partition $Name -KeyName 'number' -Rows $pulls
+    $count.closed = Save-Rows -Table 'ClosedPullRequests' -Partition $Name -KeyName 'number' -Rows @($pulls | Where-Object { $_.state -eq 'closed' })
+    $count.contributors = Save-Rows -Table 'Contributors' -Partition $Name -KeyName 'login' -Rows @($people.Values)
+
+    $count.issues = Save-Rows -Table 'Issues' -Partition $Name -KeyName 'number' -Rows @(
+        Get-GitHubList -Repository $Name -List 'issues' -Expected $issueCount -Since $since -Fields 'fullDatabaseId number title state createdAt updatedAt closedAt author{login} assignees(first:1){nodes{login}} milestone{title}' | ForEach-Object {
+            @{
+                id = [long]$_.fullDatabaseId; number = [int]$_.number; title = $_.title; state = $_.state.ToLower(); user = $(if ($_.author) { $_.author.login } else { 'ghost' })
+                assignee = "$($_.assignees.nodes[0].login)"; milestone = "$($_.milestone.title)"; created_at = $_.createdAt; updated_at = $_.updatedAt; closed_at = $_.closedAt; repository = $Name
             }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.number -property $openPullRequest -UpdateExisting | Out-Null
-            $dashboardopenPullRequests += $openPullRequest
-        }
-        $page += 1
-        $uri = $openPullRequestsBaseUrl + "&page=$page"
-        $openPullRequests = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-        if ($DailyRefresh) {
-            $openPullRequests = $openPullRequests | Where-Object { ($_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) -or ($_.closed_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) }
+        })
+    $count.releases = Save-Rows -Table 'Releases' -Partition $Name -KeyName 'id' -Rows @(
+        Get-GitHubRest -Path "$path/releases" | ForEach-Object { @{ id = [long]$_.id; name = $_.tag_name; date = $_.published_at; repository = $Name } })
+    if ($repo.stargazers_count) {
+        $count.stargazers = Save-Rows -Table 'Stargazers' -Partition $Name -KeyName 'id' -Rows @(
+            Get-GitHubRest -Path "$path/stargazers" -Ignore 403, 404 | ForEach-Object { @{ id = [long]$_.id; login = $_.login; avatar_url = $_.avatar_url; url = $_.url; type = $_.type; repository = $Name } })
+    }
+    if ($repo.forks_count) {
+        $forks = @(Get-GitHubRest -Path "$path/forks")
+        # Forks of the forks.
+        $forks += @($forks | Where-Object { $_.forks_count } | ForEach-Object { Get-GitHubRest -Path "repos/$($_.full_name)/forks" })
+        $count.forks = Save-Rows -Table 'Forks' -Partition $Name -KeyName 'id' -Rows @(
+            $forks | ForEach-Object { @{ id = [long]$_.id; fullName = $_.full_name; owner = $_.owner.login; createdAt = $_.created_at; repository = $Name } })
+    }
+    # Clones and views: GitHub keeps 14 days and only shows them to people who can push to the repository.
+    if ($repo.permissions.push) {
+        foreach ($kind in 'clones', 'views') {
+            $traffic = Invoke-GitHub -Uri "https://api.github.com/repos/$($env:owner)/$Name/traffic/$kind" -Ignore 403, 404
+            if (-not $traffic) { $count.noTraffic = $true; continue }
+            $count[$kind] = Save-Rows -Table $(if ($kind -eq 'clones') { 'Clones' } else { 'Views' }) -Partition $Name -KeyName 'id' -Rows @(
+                $traffic.$kind | ForEach-Object { @{ id = [int]$_.timestamp.ToUniversalTime().ToString('yyyyMMdd'); date = $_.timestamp; uniques = [int]$_.uniques; count = [int]$_.count; repository = $Name } })
         }
     }
-    Write-Host "$($dashboardopenPullRequests.Count) Open pull requests successfully loaded"
-    $return = $dashboardopenPullRequests.user | Sort-Object -Unique
-    return $return
+    else { $count.noTraffic = $true }
+
+    Save-Rows -Table 'Repository' -Partition $Name -KeyName 'id' -Rows @(@{
+        owner = $repo.owner.login; id = [long]$repo.id; name = $repo.name; fullName = $repo.full_name; forks = [int]$repo.forks_count; watchers = [int]$repo.subscribers_count
+        stargazers = [int]$repo.stargazers_count; size = [int]$repo.size; openIssues = [int]$repo.open_issues_count; archived = [bool]$repo.archived; createdAt = $repo.created_at; repository = $Name
+    }) | Out-Null
+    Save-Rows -Table 'SyncState' -Partition $Name -KeyName 'key' -Rows @(@{ key = 'sync'; lastSync = $started }) | Out-Null
+    return $count
 }
 
-Function Get-ClosedPullRequests {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $false)]
-        [Switch]$DailyRefresh
-    )
-    
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "ClosedPullRequests"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching closed pull requests..."
-    $closedPullRequestsBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/pulls?state=closed&per_page=100"
-    $header = @{authorization = "token $pat" }
-    $page = 1
-
-    $closedPullRequests = Invoke-RestMethod -Uri $closedPullRequestsBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $closedPullRequests = $closedPullRequests | Where-Object { ($_.closed_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) }
-    }
-    $dashboardclosedPullRequests = @()
-    while (($closedPullRequests.Count -gt 0) -and ($page -lt 10)) {
-        $closedPullRequests | ForEach-Object {
-            $statsUrl = "https://api.github.com/repos/$($owner)/$($repository)/pulls/$($_.number)"
-            $stats = Invoke-RestMethod -Uri $statsUrl -Method Get -ContentType "application/json" -Headers $header
-            $closedPullRequest = @{
-                id           = $_.id
-                number       = $_.number
-                user         = $_.user.login
-                state        = $_.state
-                title        = $_.title
-                createdDate  = $_.created_at
-                closedDate   = if ([String]::IsNullOrEmpty($_.closed_at)) { "" } else { $_.closed_at }
-                mergedDate   = if ([String]::IsNullOrEmpty($_.merged_at)) { "" } else { $_.merged_at }
-                additions    = $stats.additions
-                deletions    = $stats.deletions
-                changedFiles = $stats.changed_files
-            }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.number -property $closedPullRequest -UpdateExisting | Out-Null
-            $dashboardclosedPullRequests += $closedPullRequest
+Function Sync-GitHub {
+    param ([switch]$Full)
+    $started = Get-Date
+    Initialize-Tables
+    $repositories = @(Get-GitHubRepositories | Where-Object { $_ })
+    if (-not $repositories) { throw "No repository found for owner '$($env:owner)', repository '$($env:repository)': check the settings and the token." }
+    $total = [ordered]@{ pullRequests = 0; issues = 0; releases = 0; noTraffic = 0 }; $failed = @()
+    foreach ($repo in $repositories) {
+        try {
+            $count = Sync-Repository -Name $repo -Full:$Full
+            foreach ($key in @($total.Keys)) { $total[$key] += [int]$count[$key] }
         }
-        $page += 1
-        $uri = $closedPullRequestsBaseUrl + "&page=$page"
-        $closedPullRequests = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-        if ($DailyRefresh) {
-            $closedPullRequests = $closedPullRequests | Where-Object { ($_.closed_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) }
+        catch {
+            $failed += $repo
+            Write-Warning "$($repo): $($_.Exception.Message)"
         }
     }
-    Write-Host "$($dashboardclosedPullRequests.Count) Closed pull requests successfully loaded"
-    return $dashboardclosedPullRequests.number
+    Write-Host "GitHub sync done: $($repositories.Count) repositories, $($total.pullRequests) pull requests, $($total.issues) issues, $($total.releases) releases, $($total.noTraffic) repositories without traffic data, $($failed.Count) failed, $([int]((Get-Date) - $started).TotalSeconds)s"
+    if ($failed) { throw "GitHub sync failed for: $($failed -join ', '). The next run tries them again." }
 }
 
-Function Get-Stargazers {
-
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Stargazers"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching stargazers..."
-    $stargazersBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/stargazers?per_page=100"
-    $header = @{authorization = "token $pat" }
-    $page = 1
-
-    $stargazers = Invoke-RestMethod -Uri $stargazersBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    $dashboardStargazers = @()
-    while (($stargazers.Count -gt 0) -and ($page -lt 10)) {
-        $stargazers | ForEach-Object {
-            $stargazer = @{
-                login      = $_.login
-                id         = $_.id
-                avatar_url = $_.avatar_url
-                url        = $_.url
-                type       = $_.type
-            }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.id -property $stargazer -UpdateExisting | Out-Null
-            $dashboardStargazers += $stargazer
-        }
-        $page += 1
-        $uri = $stargazersBaseUrl + "&page=$page"
-        $stargazers = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-    }
-    Write-Host "$($dashboardStargazers.Count) stargazers successfully loaded"
-}
-Function Get-Contributors {
-    [CmdletBinding()]
-    param (
-        [Parameter()]
-        [array]$users
-    )
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Contributors"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching contributors..."
-    $pat = $env:pat
-    $header = @{authorization = "token $pat" }
-    $count = 0
-    $users | ForEach-Object {
-        
-        $count += 1
-        $usersUrl = "https://api.github.com/users/$_"
-        $userData = Invoke-RestMethod -Uri $usersUrl -Method Get -ContentType "application/json" -Headers $header
-        $id = [int](((Get-Date -Format "dddd MM/dd/yyyy").Split(" ")[1]) -replace "/", "") + $userData.id
-        $user = @{
-            login  = $userData.login
-            id     = $id
-            avatar = $userData.avatar_url
-        }
-        Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $id -property $user -UpdateExisting | Out-Null
-    }
-    Write-Host "$count contributors successfully loaded"
-}
-
-Function Get-Traffic {
-
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Views"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    Write-Host "Fetching Views..."
-    $viewsBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/traffic/views?per_page=100"
-    $header = @{authorization = "token $pat" }
-
-    $views = Invoke-RestMethod -Uri $viewsBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $views = $views.views | Where-Object { $_.timestamp -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
-    }
-    else {
-        $views = $views.views
-    }
-    $dashboardviews = @()
-
-    $views | ForEach-Object {
-        $id = [int]((([string]$_.timestamp).Split(" ")[0]) -replace "/", "")
-        $view = @{
-            id      = $id
-            date    = $_.timestamp
-            uniques = $_.uniques
-            count   = $_.count
-        }
-        Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $id -property $view -UpdateExisting | Out-Null
-        $dashboardviews += $view
-    }
-
-    Write-Host "$($dashboardviews.Count) views successfully loaded"
-}
-
-Function Get-Issues {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $false)]
-        [Switch]$DailyRefresh
-    )
-
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Issues"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    $issuesBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/issues?state=all&per_page=100"
-    $header = @{authorization = "token $pat" }
-    $page = 1
-
-    Write-Host "Fetching Issues..."
-    $issues = Invoke-RestMethod -Uri $issuesBaseUrl -Method Get -ContentType "application/json" -Headers $header
-    if ($DailyRefresh) {
-        $issues = $issues | Where-Object { ($_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1)) -and ($null -eq $_.pull_request) }
-    }
-    $dashboardIssues = @()
-    while ($issues.Count -gt 0) {
-        $issues | ForEach-Object {
-            $issue = @{
-                id         = $_.id
-                number     = $_.number
-                title      = $_.title
-                user       = $_.user.login
-                state      = $_.state
-                assignee   = if ([String]::IsNullOrEmpty($_.assignee)) { "" } else { $_.assignee.login }
-                milestone  = if ([String]::IsNullOrEmpty($_.milestone)) { "" } else { $_.milestone.title }
-                created_at = $_.created_at
-                updated_at = $_.updated_at
-                closed_at  = if ([String]::IsNullOrEmpty($_.closed_at)) { "" } else { $_.closed_at }
-
-            }
-            Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.id -property $issue -UpdateExisting | Out-Null
-            $dashboardIssues += $issue
-        }
-        $page += 1
-        $uri = $issuesBaseUrl + "&page=$page"
-        $issues = Invoke-RestMethod -Uri $uri -Method Get -ContentType "application/json" -Headers $header
-        if ($DailyRefresh) {
-            $issues = $issues | Where-Object { $_.created_at -gt (Get-Date -Hour 0 -Minute 00 -Second 00).AddDays(-1) }
-        }
-    }
-    Write-Host "$($dashboardIssues.Count) issues successfully loaded"
-}
-
-Function Get-Releases {
-    $owner = $env:owner
-    $repository = $env:repository
-    $pat = $env:pat
-
-    #Create table
-    $storageAccount = Get-AzStorageAccount -Name $env:storageAccount -ResourceGroupName $env:resourceGroup
-    $ctx = $storageAccount.Context
-    $partitionKey = "Releases"
-    New-AzStorageTable -Name $partitionKey -Context $ctx -ErrorAction SilentlyContinue | Out-Null
-    $table = (Get-AzStorageTable –Name $partitionKey –Context $ctx).CloudTable
-
-    $tagsBaseUrl = "https://api.github.com/repos/$($owner)/$($repository)/releases"
-    $header = @{authorization = "token $pat" }
-
-    Write-Host "Fetching Releases..."
-
-    try {
-        
-        $releases = Invoke-RestMethod -Uri $tagsBaseUrl -Method Get -ContentType "application/json" -Headers $header
-        $dashboardReleases = @()
-        if ($releases.Count -gt 0) {
-            $releases | ForEach-Object {
-                $release = @{
-                    name = $_.tag_name
-                    date = $_.published_at
-    
-                }
-                Add-AzTableRow -table $table -partitionKey $partitionKey -rowKey $_.name -property $release -UpdateExisting | Out-Null
-                $dashboardReleases += $release
-            }
-    
-            Write-Host "$($dashboardReleases.Count) github releases successfully loaded"
-        }
-        else {
-            Write-Host "There are no releases in the repository: $repository"
-        }
-    }
-    catch {
-        $StatusCode = $_.Exception.Response.StatusCode.value__
-        if ($StatusCode -eq "404") {
-            Write-Host "Releases not found in the Repository: $repository"
-            Write-Host $_.ErrorDetails.Message
-        }
-        else {
-            Write-Host "$($_.Exception.Message)"
-            Write-Host $_.ErrorDetails.Message
-        }
-    }  
-}
+Export-ModuleMember -Function Sync-GitHub

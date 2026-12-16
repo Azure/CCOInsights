@@ -23,6 +23,14 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
           enable-AzPSSession: true
+      - name: "Read settings"
+        id: settings
+        shell: pwsh
+        run: |
+          $values = (Get-Content ./dashboards/GitHubDashboard-Contributors/src/local.settings.json -Raw | ConvertFrom-Json).Values
+          "owner=$($values.owner)" >> $env:GITHUB_OUTPUT
+          "repository=$($values.repository)" >> $env:GITHUB_OUTPUT
+          "storageAccount=$($values.storageAccount)" >> $env:GITHUB_OUTPUT
       - name: "Deploy infrastructure"
         id: rg
         uses: azure/arm-deploy@a1361c2c2cd398621955b16ca32e01c65ea340f5 # v2.0.0
@@ -30,22 +38,16 @@ jobs:
           deploymentName: ${{ github.event.inputs.resourceGroupName }}
           resourceGroupName: ${{ github.event.inputs.resourceGroupName }}
           template: ./dashboards/GitHubDashboard-Contributors/infrastructure/deploy.bicep
-      - name: "Replace tokens"
-        shell: pwsh
-        run: |
-          $ConvertTokenListFunctionInput = @{
-            FilePath   = './dashboards/GitHubDashboard-Contributors/src/local.settings.json'
-            TokenName  = '<<PAT>>'
-            TokenValue = '${{ secrets.PAT }}'
-          }
-          ./tools/scripts/Convert-TokenInFile.ps1 @ConvertTokenListFunctionInput -Verbose
+          parameters: >-
+            staname=${{ steps.settings.outputs.storageAccount }}
+            owner=${{ steps.settings.outputs.owner }}
+            repository=${{ steps.settings.outputs.repository }}
+            pat=${{ secrets.PAT }}
       - name: "Deploy code"
         shell: pwsh
         run: |
           # Initialize parameters
-          Install-Module -Name Az.Functions -Force
-          $functionApp = Get-AzFunctionApp -ResourceGroupName '${{ github.event.inputs.resourceGroupName }}'
-          $functionAppName = $functionApp[0].Name
+          $functionAppName = '${{ steps.rg.outputs.functionAppName }}'
           $DeployFunctionInputs = @{
               ResourceGroup      = '${{ github.event.inputs.resourceGroupName }}'
               FunctionAppName    = $functionAppName

@@ -1,16 +1,5 @@
-# Input bindings are passed in via param block.
 param($Timer)
 
-Import-Module Common
-Get-Repository
-Get-Forks -DailyRefresh
-Get-Clones -DailyRefresh
-$users = Get-OpenPullRequests -DailyRefresh
-if ($users.Count -gt 0) {
-    Get-Contributors -users $users
-}
-$pullRequestsNumbers = Get-ClosedPullRequests -DailyRefresh
-Get-Stargazers
-Get-Traffic
-Get-Issues -DailyRefresh
-Get-Releases
+# Only reads what changed since the last successful run of each repository. The first run reads everything.
+Import-Module "$PSScriptRoot/../Modules/Common/Common.psm1" -Force
+Sync-GitHub

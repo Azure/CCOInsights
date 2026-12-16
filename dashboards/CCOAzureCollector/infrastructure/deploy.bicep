@@ -94,7 +94,7 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
     httpsOnly: true
     siteConfig: {
       alwaysOn: true
-      powerShellVersion: '7.4'
+      powerShellVersion: '7.6'
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
       appSettings: [

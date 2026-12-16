@@ -52,11 +52,18 @@ function Save-CcoBlob {
 }
 
 function Invoke-CcoGet {
-    # GET with retries on throttling. Returns the parsed body, or $null on 4xx (no access, not found,
-    # retired API): the dashboards already drop failed calls, so a missing blob means the same thing.
-    param([Parameter(Mandatory)][string]$Url)
+    # GET (or POST when $Body is given) with retries on throttling. Returns the parsed body, or $null on 4xx
+    # (no access, not found, retired API): the dashboards already drop failed calls, so a missing blob means
+    # the same thing. No answer at all (network down) stops the run, so it is reported as failed.
+    param([Parameter(Mandatory)][string]$Url, [string]$Body)
+    $request = if ($Body) { @{ Method = 'POST'; Uri = $Url; Payload = $Body } } else { @{ Method = 'GET'; Uri = $Url } }
     for ($attempt = 1; $attempt -le 5; $attempt++) {
-        $r = Invoke-AzRestMethod -Method GET -Uri $Url
+        $r = Invoke-AzRestMethod @request -ErrorAction SilentlyContinue -ErrorVariable requestError
+        if (-not $r.StatusCode) {
+            if ($attempt -eq 5) { throw "$($request.Method) $Url -> no answer: $($requestError[0])" }
+            Start-Sleep -Seconds (10 * $attempt)
+            continue
+        }
         if ($r.StatusCode -eq 200) { return ($r.Content | ConvertFrom-Json -Depth 100) }
         if ($r.StatusCode -eq 429 -or $r.StatusCode -ge 500) {
             $wait = [int]($r.Headers.RetryAfter.Delta.TotalSeconds)
@@ -64,10 +71,10 @@ function Invoke-CcoGet {
             Start-Sleep -Seconds $wait
             continue
         }
-        Write-Warning "GET $Url -> $($r.StatusCode)"
+        Write-Warning "$($request.Method) $Url -> $($r.StatusCode)"
         return $null
     }
-    Write-Warning "GET $Url -> gave up after retries"
+    Write-Warning "$($request.Method) $Url -> gave up after retries"
     return $null
 }
 
@@ -109,4 +116,49 @@ function Save-CcoLogQuery {
     return $r
 }
 
-Export-ModuleMember -Function Get-CcoKey, Save-CcoBlob, Invoke-CcoGet, Save-CcoArm, Save-CcoLogQuery
+function Save-CcoGraphQuery {
+    # Runs an Azure Resource Graph query over everything the identity can read and saves each page of rows as
+    # resourcegraph/<Name>/0001.json.gz, 0002.json.gz, ... The query must return an "id" column: without it
+    # Resource Graph cannot page. Pages are uploaded only when the whole query succeeded, and pages left over
+    # from a longer previous run are removed, so the dashboard never mixes two runs. Returns the row count.
+    param([Parameter(Mandatory)][string]$Query, [Parameter(Mandatory)][string]$Name)
+    $url = $script:Arm + '/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01'
+    $prefix = 'resourcegraph/' + $Name.ToLowerInvariant() + '/'
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid())
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    try {
+        $rows = 0; $page = 0; $token = $null
+        do {
+            $options = @{ resultFormat = 'table'; '$top' = 1000 }
+            if ($token) { $options['$skipToken'] = $token }
+            $r = Invoke-CcoGet -Url $url -Body (@{ query = $Query; options = $options } | ConvertTo-Json -Depth 5)
+            if ($null -eq $r) { Write-Warning "Resource Graph query '$Name' failed: previous data kept"; return $null }
+            $page++; $rows += @($r.data.rows).Count
+            $stream = [IO.Compression.GZipStream]::new([IO.File]::Create((Join-Path $folder ('{0:d4}.json.gz' -f $page))), [IO.Compression.CompressionLevel]::Optimal)
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($r.data | ConvertTo-Json -Depth 100 -Compress))
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            $token = $r.'$skipToken'
+        } while ($token)
+        if ($rows -lt $r.totalRecords) { Write-Warning "Resource Graph query '$Name': $rows of $($r.totalRecords) rows" }
+
+        $files = Get-ChildItem $folder
+        if ($env:CcoLocalFolder) {
+            $target = Join-Path $env:CcoLocalFolder $prefix
+            if (Test-Path $target) { Remove-Item $target -Recurse }
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+            $files | Copy-Item -Destination $target
+            return $rows
+        }
+        $context = Get-CcoStorageContext
+        foreach ($f in $files) {
+            Set-AzStorageBlobContent -File $f.FullName -Container $script:Container -Blob ($prefix + $f.Name) -Context $context `
+                -Properties @{ ContentType = 'application/gzip' } -Force | Out-Null
+        }
+        Get-AzStorageBlob -Container $script:Container -Prefix $prefix -Context $context |
+            Where-Object { $_.Name.Substring($prefix.Length) -notin $files.Name } | Remove-AzStorageBlob
+        return $rows
+    }
+    finally { Remove-Item $folder -Recurse -ErrorAction SilentlyContinue }
+}
+
+Export-ModuleMember -Function Get-CcoKey, Save-CcoBlob, Invoke-CcoGet, Save-CcoArm, Save-CcoLogQuery, Save-CcoGraphQuery

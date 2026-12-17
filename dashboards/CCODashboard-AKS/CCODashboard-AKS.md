@@ -10,4 +10,6 @@ The version 5.0 of the CCO Power BI Dashboard AKS add-on includes the following 
 - Security recommendations to apply from Azure Security Center 
 - Service principals (showing assigned RBAC Roles) with cluster permissions 
 - Azure Container Instances information 
-- Improved API Rest calls 
+- Improved API Rest calls
+
+The dashboard reads its data from the CCO Azure collector, so it can refresh in the Power BI service. Deploy the collector first: see the [AKS Dashboard - Deployment Guide](../../docs/wiki/AKS%20Dashboard%20-%20Deployment%20Guide.md).

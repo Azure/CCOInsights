@@ -14,5 +14,7 @@
   - [ADO Dashboard](./ADO%20Dashboard.md)
     - [Deployment Guide](ADO%20Dashboard%20-%20Deployment%20Guide)
     - [Reports](ADO%20Dashboard%20-%20Reports)
+  - AKS Dashboard
+    - [Deployment Guide](AKS%20Dashboard%20-%20Deployment%20Guide)
 - [Troubleshooting guide](./Troubleshooting%20Guide)
 - [Release notes](Release%20Notes)
